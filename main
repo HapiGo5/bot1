@@ -1,0 +1,212 @@
+ import telebot
+from telebot import types
+import sqlite3
+
+bot = telebot.TeleBot(TOKEN)
+
+# =======================
+# DATABASE SQLITE
+# =======================
+conn = sqlite3.connect("bot.db", check_same_thread=False)
+# Включаем доступ к данным по именам колонок (user['messages'])
+conn.row_factory = sqlite3.Row
+cursor = conn.cursor()
+
+cursor.execute("""
+               CREATE TABLE IF NOT EXISTS users
+               (
+                   user_id
+                   INTEGER
+                   PRIMARY
+                   KEY,
+                   messages
+                   INTEGER
+                   DEFAULT
+                   0,
+                   coins
+                   INTEGER
+                   DEFAULT
+                   0,
+                   level
+                   INTEGER
+                   DEFAULT
+                   1,
+                   exp
+                   INTEGER
+                   DEFAULT
+                   0
+               )
+               """)
+conn.commit()
+
+
+# =======================
+# ФУНКЦИИ БАЗЫ
+# =======================
+def init_user(user_id):
+    cursor.execute("SELECT user_id FROM users WHERE user_id=?", (user_id,))
+    if cursor.fetchone() is None:
+        cursor.execute(
+            "INSERT INTO users (user_id, messages, coins, level, exp) VALUES (?, 0, 0, 1, 0)",
+            (user_id,)
+        )
+        conn.commit()
+
+
+def get_user(user_id):
+    cursor.execute("SELECT * FROM users WHERE user_id=?", (user_id,))
+    return cursor.fetchone()
+
+
+def add_exp(user_id, amount):
+    user = get_user(user_id)
+    new_exp = user['exp'] + amount
+    level = user['level']
+
+    # Логика повышения уровня
+    if new_exp >= level * 100:
+        new_exp = 0
+        level += 1
+        bot.send_message(user_id, f"🆙 Поздравляем! Ваш уровень повышен до {level}!")
+
+    cursor.execute("UPDATE users SET exp=?, level=? WHERE user_id=?", (new_exp, level, user_id))
+    conn.commit()
+
+
+def add_coins(user_id, amount):
+    cursor.execute("UPDATE users SET coins = coins + ? WHERE user_id=?", (amount, user_id))
+    conn.commit()
+
+
+def is_admin(chat_id, user_id):
+    try:
+        member = bot.get_chat_member(chat_id, user_id)
+        return member.status in ["administrator", "creator"]
+    except:
+        return False
+
+
+# =======================
+# КОМАНДЫ
+# =======================
+
+@bot.message_handler(commands=['start'])
+def start(message):
+    init_user(message.from_user.id)
+    bot.send_message(message.chat.id,
+                     "👋 Добро пожаловать в чат!\n\nКоманды:\n/profile — твой профиль\n/balance — кошелек\n/shop — магазин\n/top — рейтинг")
+
+# =======================
+# ПРОФИЛЬ
+# =======================
+@bot.message_handler(commands=['profile'])
+def profile(message):
+    init_user(message.from_user.id)
+    user = get_user(message.from_user.id)
+
+    name = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
+
+    text = (f"👤 **Профиль: {name}**\n"
+            f"🆔 ID: `{user['user_id']}`\n"
+            f"📊 Уровень: {user['level']}\n"
+            f"✨ Опыт: {user['exp']}/{user['level'] * 100}\n"
+            f"💰 Монеты: {user['coins']}\n"
+            f"✉️ Сообщений: {user['messages']}")
+
+    bot.send_message(message.chat.id, text, parse_mode="Markdown")
+
+@bot.message_handler(commands=['balance'])
+def balance(message):
+    init_user(message.from_user.id)
+    user = get_user(message.from_user.id)
+    bot.send_message(message.chat.id, f"💰 Ваш баланс: {user['coins']} монет")
+
+
+# --- Магазин ---
+SHOP_ITEMS = {
+    "shield_prefix": {"name": "Префикс 'Щит'", "price": 150},
+    "change_character": {"name": "Смена персонажа", "price": 100},
+}
+
+
+@bot.message_handler(commands=['shop'])
+def show_shop(message):
+    init_user(message.from_user.id)
+    markup = types.InlineKeyboardMarkup()
+    for key, item in SHOP_ITEMS.items():
+        markup.add(types.InlineKeyboardButton(f"{item['name']} — {item['price']} 🪙", callback_data=f"buy_{key}"))
+    bot.send_message(message.chat.id, "🛒 Магазин предметов:", reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("buy_"))
+def buy_item(call):
+    user_id = call.from_user.id
+    item_key = call.data[4:]
+    user = get_user(user_id)
+
+    item = SHOP_ITEMS[item_key]
+    if user['coins'] < item['price']:
+        bot.answer_callback_query(call.id, f"❌ Недостаточно монет!")
+        return
+
+    add_coins(user_id, -item['price'])
+    bot.answer_callback_query(call.id, f"✅ Куплено: {item['name']}")
+
+
+# --- Топ ---
+@bot.message_handler(commands=['top'])
+def top_users(message):
+    # Берем топ 10 по монетам
+    cursor.execute("SELECT user_id, coins FROM users ORDER BY coins DESC LIMIT 10")
+    users = cursor.fetchall()
+
+    text = "🏆 **Топ 10 богачей чата:**\n\n"
+
+    for i, row in enumerate(users, start=1):
+        uid = row['user_id']
+        coins = row['coins']
+
+        try:
+            # Получаем данные о пользователе из текущего чата
+            member = bot.get_chat_member(message.chat.id, uid)
+            user_obj = member.user
+
+            if user_obj.username:
+                display_name = f"@{user_obj.username}"
+            else:
+                display_name = user_obj.first_name
+        except Exception:
+            # Если пользователь вышел из чата или данные недоступны
+            display_name = f"Игрок {uid}"
+
+        text += f"{i}. {display_name} — {coins} 🪙\n"
+
+    bot.send_message(message.chat.id, text, parse_mode="Markdown")
+
+# =======================
+# ОБРАБОТЧИК СООБЩЕНИЙ (В САМОМ КОНЦЕ)
+# =======================
+
+@bot.message_handler(func=lambda message: True)
+def messages_handler(message):
+    user_id = message.from_user.id
+    init_user(user_id)
+
+    # 1. Увеличиваем счетчик сообщений
+    cursor.execute("UPDATE users SET messages = messages + 1 WHERE user_id=?", (user_id,))
+    conn.commit()
+
+    # 2. Проверяем обновленное количество для наград
+    user = get_user(user_id)
+    cnt = user['messages']
+
+    # Награда каждые 50 сообщений
+    if cnt > 0 and cnt % 50 == 0:
+        add_coins(user_id, 10)
+        add_exp(user_id, 5)
+        bot.send_message(message.chat.id,
+                         f"🎉 {message.from_user.first_name} преодолел порог в {cnt} сообщений и получил бонусы!")
+
+
+print("Бот успешно запущен...")
+bot.infinity_polling()
